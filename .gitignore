@@ -22,3 +22,8 @@ Thumbs.db
 # Mission Logs (flight test logs generated locally)
 *.log
 cansat_log.csv
+cansat_log_hmac.csv
+cansat_log_hmac_v2.csv
+cansat_log_hmac_v3.csv
+hmac.key
+anomaly_model.bin

@@ -4,11 +4,20 @@ import network
 import os
 from machine import Pin, I2C, UART, SPI
 from bmp280 import BMP280
+from telemetry_integrity import decode_hex_key, hmac_sha256
+from telemetry_anomaly import IsolationForestDetector
 
 # ============= CONFIGURATION =============
 WIFI_SSID = "CANSAT_LIVE"
 WIFI_PASSWORD = "12345678"
 LOG_INTERVAL = 1  # seconds between logs
+
+try:
+    anomaly_detector = IsolationForestDetector('/anomaly_model.bin')
+    print("✓ Isolation Forest model loaded")
+except Exception as e:
+    anomaly_detector = None
+    print("✗ ML anomaly detection disabled:", e)
 
 # ============= TIMER =============
 start_time = time.ticks_ms()
@@ -97,6 +106,7 @@ def read_gps():
 # ============= SD CARD SETUP =============
 sd_available = False
 log_file = None
+hmac_key = None
 
 try:
     from sdcard import SDCard
@@ -109,18 +119,25 @@ try:
     sd = SDCard(spi, cs)
     os.mount(sd, '/sd')
     
-    # Create log file with timestamp
-    log_filename = '/sd/cansat_log.csv'
+    # Keep unsigned logs from earlier firmware separate from signed logs.
+    log_filename = '/sd/cansat_log_hmac_v3.csv'
     
-    # Check if file exists, if not create with headers
+    # Load the shared secret from a file provisioned on the Pico, never from source.
+    try:
+        with open('/hmac.key', 'r') as key_file:
+            hmac_key = decode_hex_key(key_file.read())
+    except Exception as e:
+        raise OSError("HMAC key unavailable or invalid: " + str(e))
+
     try:
         with open(log_filename, 'r') as f:
             pass
-    except:
+    except OSError:
         with open(log_filename, 'w') as f:
-            f.write("Time(s),Temp(C),Pressure(hPa),Altitude_BMP(m),Accel_X(g),Accel_Y(g),Accel_Z(g),Gyro_X(deg/s),Gyro_Y(deg/s),Gyro_Z(deg/s),GPS_Lat,GPS_Lon,GPS_Alt(m),Satellites\n")
+            f.write("Time(s),Temp(C),Pressure(hPa),Altitude_BMP(m),Accel_X(g),Accel_Y(g),Accel_Z(g),Gyro_X(deg/s),Gyro_Y(deg/s),Gyro_Z(deg/s),GPS_Lat,GPS_Lon,GPS_Alt(m),Satellites,Anomaly_Ready,Anomaly,Anomaly_Score,Anomaly_Sensors,Sequence,HMAC_SHA256\n")
     
     sd_available = True
+    print("✓ HMAC-SHA256 signing and replay sequence tracking enabled")
     print("✓ SD card initialized")
     print(f"✓ Logging to: {log_filename}")
     
@@ -130,13 +147,16 @@ except Exception as e:
 
 def log_to_sd(data):
     if not sd_available:
-        return
+        return False
     
     try:
-        with open('/sd/cansat_log.csv', 'a') as f:
-            f.write(data + '\n')
+        signature = hmac_sha256(hmac_key, data.encode('utf-8'))
+        with open(log_filename, 'a') as f:
+            f.write(data + ',' + signature + '\n')
+        return True
     except Exception as e:
         print("SD write error:", e)
+        return False
 
 # ============= WIFI ACCESS POINT =============
 ap = network.WLAN(network.AP_IF)
@@ -177,6 +197,15 @@ sensor_data = {
 }
 
 last_log_time = 0
+frame_sequence = 0
+anomaly_status = {
+    'ready': False,
+    'anomaly': False,
+    'score': 0.0,
+    'sensors': []
+}
+pending_anomaly_sensors = []
+pending_anomaly_score = 0.0
 
 # ============= MAIN LOOP =============
 while True:
@@ -186,12 +215,16 @@ while True:
     read_gps()
     
     # Read BMP280
+    current_readings = {}
     if bmp_available:
         try:
             sensor_data['temperature'] = bmp.temperature
             sensor_data['pressure'] = bmp.pressure / 100  # Convert to hPa
             # Calculate altitude from pressure (simplified formula)
             sensor_data['altitude_bmp'] = 44330 * (1 - (sensor_data['pressure'] / 1013.25) ** 0.1903)
+            current_readings['temperature'] = sensor_data['temperature']
+            current_readings['pressure'] = sensor_data['pressure']
+            current_readings['altitude_bmp'] = sensor_data['altitude_bmp']
         except Exception as e:
             print("BMP280 error:", e)
     
@@ -204,19 +237,55 @@ while True:
         sensor_data['gx'] = gx
         sensor_data['gy'] = gy
         sensor_data['gz'] = gz
+        current_readings['ax'] = ax
+        current_readings['ay'] = ay
+        current_readings['az'] = az
+        current_readings['gx'] = gx
+        current_readings['gy'] = gy
+        current_readings['gz'] = gz
+
+    if anomaly_detector is not None and current_readings:
+        anomaly_status = anomaly_detector.update(current_readings)
+        if anomaly_status['anomaly']:
+            pending_anomaly_score = max(pending_anomaly_score, anomaly_status['score'])
+            for name in anomaly_status['sensors']:
+                if name not in pending_anomaly_sensors:
+                    pending_anomaly_sensors.append(name)
     
     sensor_data['time'] = current_time
     
     # Log to SD card at intervals
     if current_time - last_log_time >= LOG_INTERVAL:
-        log_data = f"{sensor_data['time']:.1f},{sensor_data['temperature']:.2f},{sensor_data['pressure']:.2f},{sensor_data['altitude_bmp']:.2f},{sensor_data['ax']:.3f},{sensor_data['ay']:.3f},{sensor_data['az']:.3f},{sensor_data['gx']:.2f},{sensor_data['gy']:.2f},{sensor_data['gz']:.2f},{gps_data['latitude']},{gps_data['longitude']},{gps_data['altitude']},{gps_data['satellites']}"
-        log_to_sd(log_data)
+        logged_sensors = list(pending_anomaly_sensors)
+        for name in anomaly_status['sensors']:
+            if name not in logged_sensors:
+                logged_sensors.append(name)
+        logged_anomaly = bool(logged_sensors)
+        logged_score = max(pending_anomaly_score, anomaly_status['score'])
+        anomaly_sensors = "|".join(logged_sensors)
+        log_data = f"{sensor_data['time']:.1f},{sensor_data['temperature']:.2f},{sensor_data['pressure']:.2f},{sensor_data['altitude_bmp']:.2f},{sensor_data['ax']:.3f},{sensor_data['ay']:.3f},{sensor_data['az']:.3f},{sensor_data['gx']:.2f},{sensor_data['gy']:.2f},{sensor_data['gz']:.2f},{gps_data['latitude']},{gps_data['longitude']},{gps_data['altitude']},{gps_data['satellites']},{int(anomaly_status['ready'])},{int(logged_anomaly)},{logged_score:.2f},{anomaly_sensors},{frame_sequence}"
+        if log_to_sd(log_data):
+            frame_sequence += 1
+            pending_anomaly_sensors = []
+            pending_anomaly_score = 0.0
         last_log_time = current_time
         print(f"[{current_time:.1f}s] Logged data")
     
     # Handle web requests
     try:
         client, addr = server.accept()
+        if anomaly_detector is None:
+            anomaly_message = "ML model not loaded"
+        elif not anomaly_status['ready']:
+            anomaly_message = "Waiting for all sensors"
+        elif anomaly_status['anomaly']:
+            anomaly_message = "ANOMALY: " + "|".join(anomaly_status['sensors'])
+        else:
+            anomaly_message = "Sensors normal"
+        if anomaly_detector is None or not anomaly_status['ready']:
+            anomaly_color = '#facc15'
+        else:
+            anomaly_color = '#f87171' if anomaly_status['anomaly'] else '#4ade80'
         
         html = f"""HTTP/1.1 200 OK
 Content-Type: text/html
@@ -338,6 +407,12 @@ h1 {{
     border-radius: 10px;
     margin-top: 10px;
 }}
+
+.anomaly-status {{
+    padding: 10px;
+    border-radius: 10px;
+    margin-top: 10px;
+}}
 </style>
 </head>
 <body>
@@ -431,8 +506,11 @@ h1 {{
     </div>
     
     <div class="status">
-        <span class="status-indicator"></span>
+        <span class="status-indicator" style="background: {anomaly_color};"></span>
         <strong>Live Data Stream Active</strong>
+        <div class="anomaly-status" style="background: {anomaly_color}33;">
+            Sensor check: {anomaly_message} (score: {anomaly_status['score']:.2f})
+        </div>
         <div class="sd-status">
             SD Card: {'Logging Active' if sd_available else 'Not Available'}
         </div>

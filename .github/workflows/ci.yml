@@ -20,10 +20,16 @@ jobs:
       with:
         python-version: "3.11"
 
+    - name: Install ML training dependency
+      run: python -m pip install -r requirements-ml.txt
+
     - name: Verify Python syntax across all project scripts
       run: |
         python -m py_compile main.py
+        python -m py_compile telemetry_integrity.py
+        python -m py_compile telemetry_anomaly.py
         python -m py_compile tools/log_analyzer.py
+        python -m py_compile tools/train_anomaly_model.py
         python -m py_compile "Test files/Battery_test.py"
         python -m py_compile "Test files/BME280_TEST.py"
         python -m py_compile "Test files/gps_test.py"

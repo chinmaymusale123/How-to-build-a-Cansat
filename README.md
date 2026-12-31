@@ -65,6 +65,9 @@ For detailed wiring and pinout instructions, see [CONNECTIONS.md](CONNECTIONS.md
 - **Flight Dynamics & Motion:** MPU6050 6-axis IMU measuring linear acceleration and rotational rates.
 - **Geographic Tracking:** Real-time NMEA sentence parsing for latitude, longitude, satellite count, and GPS altitude.
 - **Fault-Tolerant Logging:** MicroSD storage logs telemetry to `/sd/cansat_log.csv` and safely continues execution even if the SD card is disconnected.
+- **HMAC-SHA256 Log Integrity:** Each row in `/sd/cansat_log_hmac_v3.csv` is signed with a provisioned secret key; the post-flight analyzer can verify signatures and skip altered or unsigned rows.
+- **Replay Detection:** Signed log rows carry an increasing sequence number. During post-flight verification, duplicate and out-of-order sequences are flagged and excluded from flight statistics.
+- **Live Sensor Anomaly Detection:** A trained Isolation Forest scores BMP280 and MPU6050 readings on the Pico W and flags unusual sensor combinations on the dashboard and in signed logs.
 - **Wireless Web Dashboard:** Self-hosted HTTP server auto-refreshing telemetry every second with zero client installation needed.
 
 ---
@@ -97,12 +100,17 @@ How-to-build-a-Cansat/
 │   ├── SD_CARD_TEST.py
 │   └── Test_Pico_W.py
 ├── tests/                       # Ground tooling test suite
+│   ├── test_anomaly_model.py
 │   └── test_log_analyzer.py
+├── telemetry_anomaly.py         # Compact Isolation Forest inference for MicroPython
+├── telemetry_integrity.py       # MicroPython-compatible HMAC helpers
 ├── tools/
-│   └── log_analyzer.py          # Post-flight CSV telemetry analysis tool
+│   ├── log_analyzer.py          # Post-flight CSV telemetry analysis tool
+│   └── train_anomaly_model.py   # Train/export Isolation Forest from flight logs
 ├── CONNECTIONS.md               # Hardware pinout guide
 ├── LICENSE                      # MIT License
 ├── main.py                      # Primary flight software entrypoint
+├── requirements-ml.txt           # Desktop-only ML training dependency
 └── README.md
 ```
 
@@ -115,8 +123,19 @@ Flash the included MicroPython firmware (`Imported libraries/RPI_PICO_W-*.uf2`) 
 
 ### 2. Upload Libraries & Code
 Using Thonny IDE or `mpremote`:
-1. Upload all files from `Imported libraries/` to the root of the Pico.
+1. Upload all files from `Imported libraries/`, `telemetry_integrity.py`, and `telemetry_anomaly.py` to the root of the Pico.
 2. Upload `main.py` to the Pico.
+3. Generate a random HMAC key on your computer with `python -c "import secrets; print(secrets.token_hex(32))"` and save the 64-character result in a root-level Pico file named `hmac.key`. Keep the key private and do not commit it to source control.
+
+The Pico signs every CSV row using that key and adds an increasing sequence number. The new signed log is `/sd/cansat_log_hmac_v3.csv`; an invalid or missing key disables SD logging and reports the reason on startup. The versioned filename keeps earlier logs intact. To verify the log on your computer, set `CANSAT_HMAC_KEY` to the same 64-character hex key before running the analyzer. The analyzer skips rows whose signatures are missing or invalid, as well as duplicate or out-of-order sequence numbers. Without the environment variable, it analyzes rows without checking signatures or replay sequences.
+
+The ML model is trained on a computer from representative, known-good flight logs, then exported as a compact binary for the Pico. Install the desktop-only training dependency with `python -m pip install -r requirements-ml.txt`. After collecting a normal flight log, set `CANSAT_HMAC_KEY` as above and run:
+
+```bash
+python tools/train_anomaly_model.py cansat_log_hmac_v3.csv --output anomaly_model.bin
+```
+
+Copy `anomaly_model.bin` to the root of the Pico alongside `main.py`. The Pico runs the forest locally; scikit-learn is not installed on the Pico. Without the trained model file, telemetry and signed logging continue, but anomaly detection is explicitly disabled. Train with healthy logs covering expected flight phases; known faults or unrepresentative training data can make alerts unreliable. The model's contamination setting defaults to 2% and can be changed with `--contamination`.
 
 ### 3. Power On & Connect
 1. Connect the battery. The Pico will start broadcasting Wi-Fi:
@@ -132,11 +151,15 @@ Using Thonny IDE or `mpremote`:
 
 ## Post-Flight Data Analysis
 
-After retrieving the CanSat from flight, insert the MicroSD card into your computer and run the built-in telemetry log analyzer:
+After retrieving the CanSat from flight, insert the MicroSD card into your computer and run the built-in telemetry log analyzer. For signature verification, provide the same secret used on the Pico:
 
 ```bash
-# Run log analyzer on your flight data
-python tools/log_analyzer.py cansat_log.csv
+# PowerShell
+$env:CANSAT_HMAC_KEY = "<64-character key from hmac.key>"
+python tools/log_analyzer.py cansat_log_hmac_v3.csv
+
+# macOS/Linux
+CANSAT_HMAC_KEY="<64-character key from hmac.key>" python tools/log_analyzer.py cansat_log_hmac_v3.csv
 ```
 
 ### Example Summary Output:

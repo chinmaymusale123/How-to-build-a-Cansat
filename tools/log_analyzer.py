@@ -13,6 +13,9 @@ import csv
 import math
 from typing import Dict, Any, List, Optional
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from telemetry_integrity import decode_hex_key, verify_hmac_sha256
+
 
 def parse_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     """Safely parse float values from telemetry rows."""
@@ -25,7 +28,7 @@ def parse_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         return default
 
 
-def analyze_log(file_path: str) -> Dict[str, Any]:
+def analyze_log(file_path: str, hmac_key: Optional[bytes] = None) -> Dict[str, Any]:
     """
     Analyze a CanSat CSV telemetry file and return flight metrics.
 
@@ -43,6 +46,14 @@ def analyze_log(file_path: str) -> Dict[str, Any]:
     gps_fixes: int = 0
     corrupt_rows: int = 0
     total_rows: int = 0
+    integrity_checked: int = 0
+    integrity_failed: int = 0
+    sequence_checked: int = 0
+    duplicate_sequences: int = 0
+    out_of_order_sequences: int = 0
+    sequence_errors: int = 0
+    seen_sequences = set()
+    last_sequence = None
 
     with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
         reader = csv.reader(f)
@@ -63,6 +74,40 @@ def analyze_log(file_path: str) -> Dict[str, Any]:
                     header = ["time", "temp", "pressure", "altitude", "ax", "ay", "az", "gx", "gy", "gz", "lat", "lon", "gps_alt", "sats"]
 
             total_rows += 1
+            if hmac_key is not None:
+                integrity_checked += 1
+                if len(row) < 15 or not verify_hmac_sha256(
+                    hmac_key, ",".join(row[:-1]).encode("utf-8"), row[-1]
+                ):
+                    integrity_failed += 1
+                    corrupt_rows += 1
+                    continue
+
+                if len(row) >= 16:
+                    sequence_checked += 1
+                    try:
+                        sequence = int(row[-2])
+                        if sequence < 0:
+                            raise ValueError("sequence cannot be negative")
+                    except ValueError:
+                        sequence_errors += 1
+                        corrupt_rows += 1
+                        continue
+
+                    duplicate = sequence in seen_sequences
+                    out_of_order = last_sequence is not None and sequence < last_sequence
+                    seen_sequences.add(sequence)
+                    if duplicate:
+                        duplicate_sequences += 1
+                    elif out_of_order:
+                        out_of_order_sequences += 1
+                    else:
+                        last_sequence = sequence
+
+                    if duplicate or out_of_order:
+                        corrupt_rows += 1
+                        continue
+
             if len(row) < 4:
                 corrupt_rows += 1
                 continue
@@ -116,6 +161,13 @@ def analyze_log(file_path: str) -> Dict[str, Any]:
         "total_samples": total_rows,
         "valid_samples": len(times),
         "corrupt_rows": corrupt_rows,
+        "integrity_checked": integrity_checked,
+        "integrity_failed": integrity_failed,
+        "sequence_checked": sequence_checked,
+        "duplicate_sequences": duplicate_sequences,
+        "out_of_order_sequences": out_of_order_sequences,
+        "sequence_errors": sequence_errors,
+        "replay_detected": duplicate_sequences + out_of_order_sequences,
         "duration_seconds": round(duration, 2),
         "temperature": {
             "min": round(min(temps), 2) if temps else None,
@@ -145,6 +197,13 @@ def print_summary(report: Dict[str, Any], filepath: str) -> None:
     print(f"Total Samples Logged:    {report['total_samples']}")
     print(f"Valid Telemetry Frames:  {report['valid_samples']}")
     print(f"Corrupt / Skipped Rows:  {report['corrupt_rows']}")
+    if report["integrity_checked"]:
+        print(f"HMAC Checks Passed:      {report['integrity_checked'] - report['integrity_failed']}")
+        print(f"HMAC Checks Failed:      {report['integrity_failed']}")
+    if report["sequence_checked"]:
+        print(f"Duplicate Sequences:     {report['duplicate_sequences']}")
+        print(f"Out-of-order Sequences:  {report['out_of_order_sequences']}")
+        print(f"Replay Rows Detected:    {report['replay_detected']}")
     print(f"Total Flight Duration:   {report['duration_seconds']} seconds")
     print("-" * 55)
     print("ALTITUDE & APOGEE:")
@@ -173,7 +232,10 @@ if __name__ == "__main__":
 
     target_file = sys.argv[1]
     try:
-        summary = analyze_log(target_file)
+        hmac_key = None
+        if os.environ.get("CANSAT_HMAC_KEY"):
+            hmac_key = decode_hex_key(os.environ["CANSAT_HMAC_KEY"])
+        summary = analyze_log(target_file, hmac_key=hmac_key)
         print_summary(summary, target_file)
     except Exception as err:
         print(f"Error analyzing log: {err}")
